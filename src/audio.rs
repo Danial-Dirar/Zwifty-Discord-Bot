@@ -84,6 +84,8 @@ impl Tools {
 
     fn ytdlp_command(&self) -> Command {
         let mut command = Command::new(&self.ytdlp);
+        // yt-dlp knows a thousand sites and can fetch any web page. Here it reads YouTube only.
+        command.args(["--use-extractors", "youtube.*"]);
         if let Some(runtime) = &self.js_runtime {
             command.args(["--js-runtimes", runtime]);
         }
@@ -122,11 +124,11 @@ impl PlayRequest {
         let lower = text.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
             let url = reqwest::Url::parse(text).map_err(|_| anyhow!("That link does not look right."))?;
-            let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-            if !YOUTUBE_HOSTS.contains(&host.as_str()) {
+            if !is_youtube(&url) {
                 bail!("Only YouTube links work for now. For radio, use `{} radio play`.", crate::commands::PREFIX);
             }
-            return Ok(Self::Url(url.into()));
+            let plain = plain_youtube_address(&url).context("That YouTube link is not a video or a playlist.")?;
+            return Ok(Self::Url(plain));
         }
         Ok(Self::Search(text.chars().take(200).collect()))
     }
@@ -137,6 +139,39 @@ impl PlayRequest {
             Self::Url(url) => url.clone(),
             Self::Search(words) => format!("ytsearch1:{words}"),
         }
+    }
+}
+
+fn is_youtube(url: &reqwest::Url) -> bool {
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    matches!(url.scheme(), "http" | "https") && YOUTUBE_HOSTS.contains(&host.as_str())
+}
+
+/// A video or playlist ID: letters, digits, `-` and `_` only.
+fn is_youtube_id(text: &str) -> bool {
+    (1..=64).contains(&text.len()) && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// The video or playlist a YouTube link names, written out again from its IDs alone. Whatever
+/// else the link carried (a port, a user name, other parameters, a fragment) never reaches
+/// yt-dlp. `None` for YouTube pages that are neither, such as a channel.
+fn plain_youtube_address(url: &reqwest::Url) -> Option<String> {
+    let parameter = |name: &str| {
+        url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned()).filter(|id| is_youtube_id(id))
+    };
+    let path: Vec<&str> = url.path_segments().map(|parts| parts.filter(|part| !part.is_empty()).collect()).unwrap_or_default();
+    let short_link = url.host_str().is_some_and(|host| host.to_ascii_lowercase().ends_with("youtu.be"));
+    let video = match path.as_slice() {
+        [id, ..] if short_link => Some((*id).to_owned()).filter(|id| is_youtube_id(id)),
+        ["watch", ..] => parameter("v"),
+        ["shorts" | "live" | "embed" | "v", id, ..] => Some((*id).to_owned()).filter(|id| is_youtube_id(id)),
+        _ => None,
+    };
+    match (video, parameter("list")) {
+        (Some(video), Some(list)) => Some(format!("https://www.youtube.com/watch?v={video}&list={list}")),
+        (Some(video), None) => Some(format!("https://www.youtube.com/watch?v={video}")),
+        (None, Some(list)) => Some(format!("https://www.youtube.com/playlist?list={list}")),
+        (None, None) => None,
     }
 }
 
@@ -187,7 +222,8 @@ fn parse_ytdlp_output(stdout: &str) -> Vec<TrackInfo> {
         .lines()
         .filter_map(|line| serde_json::from_str::<YtdlpEntry>(line.trim()).ok())
         .filter_map(|entry| {
-            let url = entry.webpage_url.or(entry.url).filter(|u| u.starts_with("http"))?;
+            // Only YouTube pages are queued, whatever yt-dlp answers with.
+            let url = entry.webpage_url.or(entry.url).filter(|u| reqwest::Url::parse(u).is_ok_and(|u| is_youtube(&u)))?;
             let live = entry.is_live.unwrap_or(false) || entry.live_status.as_deref() == Some("is_live");
             let thumbnail = entry
                 .id
@@ -427,6 +463,10 @@ fn open_stream(tools: &Tools, url: &str) -> io::Result<Pipeline> {
         // A connection that goes silent for 15 seconds is given up, not waited on for ever.
         "-rw_timeout",
         "15000000",
+        // The address was checked before it came here (`radio::public_stream_url`), with its
+        // redirects followed. The player goes nowhere else.
+        "-max_redirects",
+        "0",
         // A station's playlist may only point at web addresses, never at local files.
         "-protocol_whitelist",
         "http,https,tcp,tls,crypto",
@@ -884,6 +924,45 @@ mod tests {
     }
 
     #[test]
+    fn a_youtube_link_is_rewritten_from_its_ids_alone() {
+        let plain = |link: &str| PlayRequest::parse(link).map(|request| request.target()).map_err(|e| e.to_string());
+        let video = Ok("https://www.youtube.com/watch?v=jNQXAC9IVRw".to_owned());
+        assert_eq!(plain("https://youtu.be/jNQXAC9IVRw?t=3"), video);
+        assert_eq!(plain("http://music.youtube.com/watch?v=jNQXAC9IVRw&feature=share#x"), video);
+        assert_eq!(plain("https://www.youtube.com/shorts/jNQXAC9IVRw"), video);
+        assert_eq!(plain("https://www.youtube.com/live/jNQXAC9IVRw?si=abc"), video);
+        // A port, a user name and stray parameters are dropped.
+        assert_eq!(plain("https://user:secret@www.youtube.com:8443/watch?v=jNQXAC9IVRw&next=http://10.0.0.1/"), video);
+        assert_eq!(
+            plain("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123"),
+            Ok("https://www.youtube.com/watch?v=jNQXAC9IVRw&list=PL123".to_owned())
+        );
+        assert_eq!(plain("https://youtube.com/playlist?list=PL123"), Ok("https://www.youtube.com/playlist?list=PL123".to_owned()));
+
+        for not_a_video in [
+            "https://www.youtube.com/@somechannel",
+            "https://www.youtube.com/redirect?q=http://10.0.0.1/",
+            "https://www.youtube.com/watch?v=../../etc",
+            "https://www.youtube.com/",
+        ] {
+            assert_eq!(plain(not_a_video), Err("That YouTube link is not a video or a playlist.".to_owned()), "{not_a_video}");
+        }
+    }
+
+    #[test]
+    fn only_youtube_pages_are_queued_from_what_yt_dlp_answers() {
+        let out = concat!(
+            r#"{"id":"jNQXAC9IVRw","title":"Me at the zoo","webpage_url":"https://www.youtube.com/watch?v=jNQXAC9IVRw"}"#,
+            "\n",
+            r#"{"id":"x","title":"Elsewhere","webpage_url":"http://10.0.0.1/internal"}"#,
+            "\n",
+            r#"{"id":"y","title":"Lookalike","url":"https://youtube.com.example.org/watch?v=y"}"#,
+        );
+        let tracks = parse_ytdlp_output(out);
+        assert_eq!(tracks.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(), ["Me at the zoo"]);
+    }
+
+    #[test]
     fn other_links_are_refused() {
         for link in [
             "https://example.org/song.mp3",
@@ -1021,6 +1100,46 @@ mod tests {
             println!("decoded {heard:.1} s from {address}");
             assert!(heard >= 4.0);
         }
+    }
+
+    /// Live: the most played stations, worldwide and in Bangladesh, still play after their
+    /// addresses are checked and followed. Some stations in the directory are simply off air.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "uses the network"]
+    async fn live_popular_stations_play_through_the_address_check() {
+        use crate::radio::{RadioBrowser, Search, public_stream_url};
+        let tools = Arc::new(real_tools());
+        let radio = RadioBrowser::new(reqwest::Client::builder().user_agent("zwifty-bot-test").build().unwrap());
+        let timeout = Duration::from_secs(10);
+        let mut stations = radio.search(Search { limit: 12, ..Default::default() }, timeout).await.unwrap();
+        stations.extend(radio.search(Search { country_code: Some("bd"), limit: 12, ..Default::default() }, timeout).await.unwrap());
+
+        let mut played = 0;
+        for station in &stations {
+            let outcome = match public_stream_url("zwifty-bot-test", station.stream_url()).await {
+                Err(error) => format!("refused: {error}"),
+                Ok(stream) => {
+                    let (tools, address) = (tools.clone(), stream.clone());
+                    let heard = tokio::task::spawn_blocking(move || {
+                        open_stream(&tools, &address).map(|pipeline| decode_seconds(pipeline, 2.0)).map_err(|e| e.to_string())
+                    })
+                    .await
+                    .unwrap();
+                    let moved = if stream == station.stream_url() { String::new() } else { format!(" (followed to {stream})") };
+                    match heard {
+                        Ok(seconds) if seconds >= 2.0 => {
+                            played += 1;
+                            format!("plays{moved}")
+                        }
+                        Ok(seconds) => format!("only {seconds:.1} s{moved}"),
+                        Err(error) => format!("silent: {error}{moved}"),
+                    }
+                }
+            };
+            println!("{} | {} | {outcome}", station.display_name(), station.stream_url());
+        }
+        println!("{played} of {} play", stations.len());
+        assert!(played * 4 >= stations.len() * 3, "most popular stations play");
     }
 
     #[test]

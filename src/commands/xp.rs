@@ -14,6 +14,55 @@ use crate::{
 /// The highest level a role can be tied to. Level 100 takes about 1.9 million XP.
 const TOP_LEVEL: u32 = 500;
 
+/// Permissions that let a member run, change or moderate a server. A role that carries one of
+/// them becomes a reward for chatting only when an administrator says so.
+const POWERFUL: serenity::Permissions = serenity::Permissions::from_bits_truncate(
+    serenity::Permissions::ADMINISTRATOR.bits()
+        | serenity::Permissions::MANAGE_GUILD.bits()
+        | serenity::Permissions::MANAGE_ROLES.bits()
+        | serenity::Permissions::MANAGE_CHANNELS.bits()
+        | serenity::Permissions::MANAGE_WEBHOOKS.bits()
+        | serenity::Permissions::MANAGE_MESSAGES.bits()
+        | serenity::Permissions::MANAGE_THREADS.bits()
+        | serenity::Permissions::MANAGE_NICKNAMES.bits()
+        | serenity::Permissions::MANAGE_GUILD_EXPRESSIONS.bits()
+        | serenity::Permissions::MANAGE_EVENTS.bits()
+        | serenity::Permissions::KICK_MEMBERS.bits()
+        | serenity::Permissions::BAN_MEMBERS.bits()
+        | serenity::Permissions::MODERATE_MEMBERS.bits()
+        | serenity::Permissions::MUTE_MEMBERS.bits()
+        | serenity::Permissions::DEAFEN_MEMBERS.bits()
+        | serenity::Permissions::MOVE_MEMBERS.bits()
+        | serenity::Permissions::VIEW_AUDIT_LOG.bits()
+        | serenity::Permissions::MENTION_EVERYONE.bits(),
+);
+
+/// The member who asks for a level role, as far as the server's ranks go.
+struct Asker {
+    owner: bool,
+    administrator: bool,
+    /// The position of the member's highest role.
+    highest: u16,
+}
+
+/// Why a member may not turn a role into a reward, if they may not.
+///
+/// Whoever sets a level role can then earn it by chatting, so the rule is Discord's own rule for
+/// giving a role by hand: only roles below your highest one. Without it, a member who may
+/// manage roles could have the bot hand them a role above their own.
+fn refusal(asker: &Asker, role_position: u16, role_permissions: serenity::Permissions) -> Option<&'static str> {
+    if asker.owner {
+        return None;
+    }
+    if asker.highest <= role_position {
+        return Some("is not below your own highest role, so you cannot make it a reward. Someone above it can.");
+    }
+    if role_permissions.intersects(POWERFUL) && !asker.administrator {
+        return Some("comes with moderation or management permissions. Only an administrator can make such a role a reward.");
+    }
+    None
+}
+
 /// Show your level, or another member's.
 #[poise::command(slash_command, prefix_command, guild_only, broadcast_typing)]
 pub async fn rank(
@@ -149,14 +198,26 @@ pub async fn add(
     if role.id.get() == guild.get() || role.managed {
         bail!("**{}** cannot be given by hand: it is everyone's role, or it belongs to an app.", clean(&role.name, 60));
     }
-    // Discord lets a bot give only roles that sit below its own highest one.
-    let (may_manage, above_role) = {
+    // Without the member's own roles nothing is saved: the check below needs them.
+    let asking = ctx.author_member().await.context("I cannot see your roles in this server. Try again in a moment.")?;
+    let (may_manage, above_role, asker) = {
         let cached = ctx.guild().context("I do not know this server yet. Try again in a moment.")?;
+        let highest_of = |member: &serenity::Member| {
+            member.roles.iter().filter_map(|id| cached.roles.get(id)).map(|held| held.position).max().unwrap_or(0)
+        };
+        let asker = Asker {
+            owner: cached.owner_id == asking.user.id,
+            administrator: cached.member_permissions(&asking).administrator(),
+            highest: highest_of(&asking),
+        };
+        // Discord lets a bot give only roles that sit below its own highest one.
         let me = cached.members.get(&ctx.framework().bot_id()).context("I cannot see my own roles in this server yet. Try again in a moment.")?;
         let permissions = cached.member_permissions(me);
-        let highest = me.roles.iter().filter_map(|id| cached.roles.get(id)).map(|mine| mine.position).max().unwrap_or(0);
-        (permissions.manage_roles() || permissions.administrator(), highest > role.position)
+        (permissions.manage_roles() || permissions.administrator(), highest_of(me) > role.position, asker)
     };
+    if let Some(reason) = refusal(&asker, role.position, role.permissions) {
+        bail!("**{}** {reason}", clean(&role.name, 60));
+    }
     if !may_manage {
         bail!("I need the **Manage Roles** permission to give roles. Add it to my role in Server Settings > Roles, then try again.");
     }
@@ -207,4 +268,47 @@ pub async fn list(ctx: Context<'_>) -> Result<(), Error> {
     }
     let lines: Vec<String> = roles.iter().map(|(level, role)| format!("Level **{level}** · <@&{role}>")).collect();
     send_card(ctx, card().title("Level roles").description(lines.join("\n"))).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: serenity::Permissions = serenity::Permissions::SEND_MESSAGES;
+
+    fn moderator(highest: u16) -> Asker {
+        Asker { owner: false, administrator: false, highest }
+    }
+
+    #[test]
+    fn a_member_can_reward_only_roles_below_their_own() {
+        assert_eq!(refusal(&moderator(5), 4, PLAIN), None);
+        assert!(refusal(&moderator(5), 5, PLAIN).is_some(), "their own highest role");
+        assert!(refusal(&moderator(5), 9, PLAIN).is_some(), "a role above them");
+        // An administrator is held to the same order of roles, as in Discord itself.
+        let administrator = Asker { owner: false, administrator: true, highest: 5 };
+        assert!(refusal(&administrator, 9, PLAIN).is_some());
+        // A member with no role at all can reward nothing.
+        assert!(refusal(&moderator(0), 0, PLAIN).is_some());
+    }
+
+    #[test]
+    fn a_role_with_power_needs_an_administrator() {
+        for power in [
+            serenity::Permissions::ADMINISTRATOR,
+            serenity::Permissions::MANAGE_ROLES,
+            serenity::Permissions::BAN_MEMBERS,
+            serenity::Permissions::MENTION_EVERYONE,
+        ] {
+            assert!(refusal(&moderator(5), 2, PLAIN | power).is_some(), "{power:?}");
+            let administrator = Asker { owner: false, administrator: true, highest: 5 };
+            assert_eq!(refusal(&administrator, 2, PLAIN | power), None, "{power:?}");
+        }
+    }
+
+    #[test]
+    fn the_owner_decides_freely() {
+        let owner = Asker { owner: true, administrator: false, highest: 0 };
+        assert_eq!(refusal(&owner, 40, serenity::Permissions::ADMINISTRATOR), None);
+    }
 }

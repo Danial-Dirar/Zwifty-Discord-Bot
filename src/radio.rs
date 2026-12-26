@@ -1,10 +1,18 @@
 //! Client for Radio Browser (https://www.radio-browser.info), a free community list of tens of
 //! thousands of internet radio stations from every country.
 
-use std::{sync::RwLock, time::Duration};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::RwLock,
+    time::Duration,
+};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
+
+/// Most redirects followed from a station's address to the stream itself.
+const STREAM_REDIRECTS: usize = 5;
+const NOT_PUBLIC: &str = "That station's address is not on the public internet, so I will not play it.";
 
 /// Used until the live server list has been fetched, and again when that fetch fails.
 const FALLBACK_SERVERS: &[&str] = &["de1.api.radio-browser.info", "fi1.api.radio-browser.info"];
@@ -192,9 +200,136 @@ impl RadioBrowser {
     }
 }
 
-/// Only plain web streams are handed to the player.
+/// Only plain web streams are handed to the player, and never one whose address names this
+/// computer or a private network. Names are looked up later, by [`public_stream_url`].
 pub fn is_playable(url: &str) -> bool {
-    matches!(reqwest::Url::parse(url), Ok(u) if matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+    reqwest::Url::parse(url).is_ok_and(|url| web_host(&url).is_some_and(|host| literal_address(&host).is_none_or(is_public_address)))
+}
+
+/// The host of an `http` or `https` address, in lower case, unless it is a local name.
+fn web_host(url: &reqwest::Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+    let local = host == "localhost" || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end));
+    (!host.is_empty() && !local).then_some(host)
+}
+
+/// The address a host is, when it is written as numbers and not as a name.
+fn literal_address(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[').trim_end_matches(']').parse().ok()
+}
+
+/// Whether an address is out on the internet: not this computer, not its own network, and not
+/// one of the ranges set aside for special uses.
+pub fn is_public_address(address: IpAddr) -> bool {
+    let v6 = match address {
+        IpAddr::V4(v4) => return is_public_v4(v4),
+        IpAddr::V6(v6) => v6,
+    };
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return is_public_v4(v4);
+    }
+    let parts = v6.segments();
+    // IPv4 addresses carried inside IPv6 ones: NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
+    if parts[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return is_public_v4(Ipv4Addr::from((u32::from(parts[6]) << 16) | u32::from(parts[7])));
+    }
+    if parts[0] == 0x2002 {
+        return is_public_v4(Ipv4Addr::from((u32::from(parts[1]) << 16) | u32::from(parts[2])));
+    }
+    let special = v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        // The old "IPv4-compatible" form, ::a.b.c.d.
+        || parts[..6] == [0; 6]
+        // Unique local (fc00::/7), link-local (fe80::/10), documentation (2001:db8::/32).
+        || parts[0] & 0xfe00 == 0xfc00
+        || parts[0] & 0xffc0 == 0xfe80
+        || (parts[0] == 0x2001 && parts[1] == 0x0db8);
+    !special
+}
+
+fn is_public_v4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    let special = address.is_loopback()
+        || address.is_private()
+        || address.is_link_local()
+        || address.is_unspecified()
+        || address.is_multicast()
+        || address.is_broadcast()
+        || address.is_documentation()
+        // "This network", carrier-grade NAT, protocol assignments, benchmarking, reserved.
+        || a == 0
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (18..20).contains(&b))
+        || a >= 240;
+    !special
+}
+
+/// Every address a stream's host has, or an error when even one of them is not public. A name
+/// that answers with both a public and a private address is refused: the player would be free
+/// to pick the private one.
+async fn public_addresses(url: &reqwest::Url) -> Result<Vec<SocketAddr>> {
+    let host = web_host(url).context(NOT_PUBLIC)?;
+    let port = url.port_or_known_default().unwrap_or(80);
+    let addresses: Vec<SocketAddr> = match literal_address(&host) {
+        Some(address) => vec![SocketAddr::new(address, port)],
+        None => tokio::time::timeout(Duration::from_secs(8), tokio::net::lookup_host((host.as_str(), port)))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(Iterator::collect)
+            .unwrap_or_default(),
+    };
+    if addresses.is_empty() {
+        bail!("That station's address cannot be found right now.");
+    }
+    if !addresses.iter().all(|address| is_public_address(address.ip())) {
+        bail!(NOT_PUBLIC);
+    }
+    Ok(addresses)
+}
+
+/// Follows a station's address to the stream itself and returns where it ends, checking at each
+/// step that the address is on the public internet. Station lists are written by anyone, and a
+/// station must not be a way to make this computer fetch from itself or its own network.
+///
+/// The player is then told to follow no redirects of its own, so it connects only to an address
+/// that was checked here.
+pub async fn public_stream_url(user_agent: &str, url: &str) -> Result<String> {
+    let mut current = reqwest::Url::parse(url).ok().context(NOT_PUBLIC)?;
+    for _ in 0..=STREAM_REDIRECTS {
+        let addresses = public_addresses(&current).await?;
+        // The request goes to the very addresses that were checked, not to a second lookup.
+        let mut client = reqwest::Client::builder()
+            .user_agent(user_agent)
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(8));
+        if let Some(host) = current.host_str().filter(|host| literal_address(host).is_none()) {
+            client = client.resolve_to_addrs(host, &addresses);
+        }
+        let client = client.build().context("cannot build the HTTP client")?;
+        let answer = match client.get(current.clone()).timeout(Duration::from_secs(8)).send().await {
+            Ok(answer) => answer,
+            // Old stream servers answer in a way only players understand. The address itself
+            // was checked, and the player follows no redirect from it.
+            Err(_) => return Ok(current.into()),
+        };
+        let next = answer
+            .status()
+            .is_redirection()
+            .then(|| answer.headers().get(reqwest::header::LOCATION)?.to_str().ok())
+            .flatten()
+            .and_then(|location| current.join(location).ok());
+        match next {
+            Some(next) => current = next,
+            None => return Ok(current.into()),
+        }
+    }
+    bail!("That station sends the player from address to address without end.")
 }
 
 pub fn looks_like_uuid(text: &str) -> bool {
@@ -260,11 +395,47 @@ mod tests {
     #[test]
     fn only_web_addresses_are_playable() {
         assert!(is_playable("https://example.org/stream.mp3"));
-        assert!(is_playable("http://10.0.0.1:8000/live"));
+        assert!(is_playable("http://203.0.114.9:8000/live"));
+        assert!(is_playable("http://[2a00:1450:4001::200e]/live"));
         assert!(!is_playable("file:///etc/passwd"));
         assert!(!is_playable("concat:a|b"));
         assert!(!is_playable("rtmp://example.org/live"));
         assert!(!is_playable(""));
+    }
+
+    #[test]
+    fn addresses_on_this_computer_or_its_network_are_not_playable() {
+        for address in [
+            "http://10.0.0.1:8000/live",
+            "http://127.0.0.1/",
+            "http://localhost:8080/",
+            "http://printer.local/",
+            "http://router.lan/",
+            "http://192.168.1.1/admin",
+            "http://172.20.3.4/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            // Other ways to write 127.0.0.1.
+            "http://2130706433/",
+            "http://0x7f.0.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[2002:c0a8:0101::1]/",
+            "http://[fd00::1]/",
+            "http://[fe80::1]/",
+        ] {
+            assert!(!is_playable(address), "{address}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_is_not_public_is_refused_before_anything_is_fetched() {
+        for address in ["http://127.0.0.1:1/live", "http://localhost/live", "file:///etc/hostname", "http://[::1]/"] {
+            let error = public_stream_url("test", address).await.unwrap_err();
+            assert_eq!(error.to_string(), NOT_PUBLIC, "{address}");
+        }
     }
 
     #[test]
