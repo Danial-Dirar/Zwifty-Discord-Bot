@@ -12,7 +12,7 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -32,17 +32,21 @@ const HEAD_LIMIT: usize = 16 * 1024;
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Connections open at once. A playing station holds one or two.
 const OPEN_AT_ONCE: usize = 64;
+/// A connection on which nothing moves for this long is closed. A stream sends all the time,
+/// and a player gives up on a silent one sooner than this.
+const IDLE: Duration = Duration::from_secs(30);
 
 /// Says whether an address may be connected to.
 type Allow = fn(IpAddr) -> bool;
 
-/// Opens the gate and returns its address, in the form a player takes as its proxy. It stays
-/// open for the life of the program.
-pub async fn open() -> io::Result<String> {
+/// Opens the gate and returns its address on this computer. It stays open for the life of the
+/// program.
+pub async fn open() -> io::Result<SocketAddr> {
     open_with(radio::is_public_address).await
 }
 
-async fn open_with(allow: Allow) -> io::Result<String> {
+/// The gate with another rule for which addresses pass. Only tests use another rule.
+pub(crate) async fn open_with(allow: Allow) -> io::Result<SocketAddr> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     tokio::spawn(async move {
@@ -60,7 +64,7 @@ async fn open_with(allow: Allow) -> io::Result<String> {
             });
         }
     });
-    Ok(format!("http://{address}"))
+    Ok(address)
 }
 
 /// What a player asks the gate for.
@@ -198,7 +202,32 @@ async fn pass(mut client: TcpStream, allow: Allow) {
     if begun.is_err() || upstream.write_all(early).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    relay(client, upstream, IDLE).await;
+}
+
+/// Carries bytes both ways until either side closes or fails, or nothing has moved for `idle`.
+/// Then both connections are closed: a server that keeps a connection open and silent cannot
+/// hold a place at the gate after the player has gone, or for longer than `idle`.
+async fn relay(mut client: TcpStream, mut upstream: TcpStream, idle: Duration) {
+    let (mut from_client, mut to_client) = client.split();
+    let (mut from_upstream, mut to_upstream) = upstream.split();
+    let (mut asked, mut answered) = ([0u8; 4096], [0u8; 16 * 1024]);
+    loop {
+        let carried = tokio::select! {
+            read = from_client.read(&mut asked) => match read {
+                Ok(count) if count > 0 => to_upstream.write_all(&asked[..count]).await.is_ok(),
+                _ => false,
+            },
+            read = from_upstream.read(&mut answered) => match read {
+                Ok(count) if count > 0 => to_client.write_all(&answered[..count]).await.is_ok(),
+                _ => false,
+            },
+            () = tokio::time::sleep(idle) => false,
+        };
+        if !carried {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -206,8 +235,8 @@ mod tests {
     use super::*;
 
     /// Sends `request` to the gate and returns everything that comes back.
-    async fn ask(gate: &str, request: &str) -> String {
-        let mut stream = TcpStream::connect(gate.trim_start_matches("http://")).await.unwrap();
+    async fn ask(gate: &SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(gate).await.unwrap();
         stream.write_all(request.as_bytes()).await.unwrap();
         let mut answer = Vec::new();
         let _ = timeout(Duration::from_secs(5), stream.read_to_end(&mut answer)).await;
@@ -293,6 +322,34 @@ mod tests {
         let request = format!("GET http://127.0.0.1:{port}/live;x?n=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Connection: close\r\n\r\n");
         assert_eq!(ask(&gate, &request).await, "HTTP/1.0 200 OK\r\n\r\nhello");
         assert_eq!(heard.await.unwrap(), format!("GET /live;x?n=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"));
+    }
+
+    /// Two ends of a connection on this computer.
+    async fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        (near, listener.accept().await.unwrap().0)
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_does_not_hold_its_place() {
+        let (_player, gate_side_of_player) = pair().await;
+        let (gate_side_of_server, _server) = pair().await;
+        // Both ends stay open and say nothing.
+        let ended = timeout(Duration::from_secs(5), relay(gate_side_of_player, gate_side_of_server, Duration::from_millis(200))).await;
+        assert!(ended.is_ok(), "the relay ends by itself");
+    }
+
+    #[tokio::test]
+    async fn the_relay_ends_when_the_player_goes() {
+        let (player, gate_side_of_player) = pair().await;
+        let (gate_side_of_server, mut server) = pair().await;
+        let relay = tokio::spawn(relay(gate_side_of_player, gate_side_of_server, Duration::from_secs(600)));
+        drop(player);
+        assert!(timeout(Duration::from_secs(5), relay).await.is_ok(), "long before the idle time");
+        // And the server's connection is closed with it.
+        let mut rest = Vec::new();
+        assert_eq!(timeout(Duration::from_secs(5), server.read_to_end(&mut rest)).await.unwrap().unwrap(), 0);
     }
 
     #[tokio::test]

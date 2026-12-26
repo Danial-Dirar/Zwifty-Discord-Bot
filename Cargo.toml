@@ -32,3 +32,6 @@ tracing-subscriber = "0.3"
 [profile.release]
 lto = "thin"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4"

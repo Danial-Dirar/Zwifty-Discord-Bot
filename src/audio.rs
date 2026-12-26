@@ -57,7 +57,7 @@ pub struct Tools {
     pub js_runtime: Option<String>,
     /// The gate (`crate::gate`) that radio streams are fetched through. Without it no stream
     /// is played.
-    pub stream_proxy: Option<String>,
+    pub stream_gate: Option<std::net::SocketAddr>,
 }
 
 impl Tools {
@@ -67,7 +67,7 @@ impl Tools {
         } else {
             ["node", "bun"].into_iter().find(|name| runs(name, "--version")).map(str::to_owned)
         };
-        Self { ytdlp: config.ytdlp_path.clone(), ffmpeg: config.ffmpeg_path.clone(), js_runtime, stream_proxy: None }
+        Self { ytdlp: config.ytdlp_path.clone(), ffmpeg: config.ffmpeg_path.clone(), js_runtime, stream_gate: None }
     }
 
     /// Plain-language problems with the helper programs, for the log at startup.
@@ -78,6 +78,9 @@ impl Tools {
         }
         if !runs(&self.ytdlp, "--version") {
             problems.push(format!("`{}` does not run: YouTube cannot play. Install yt-dlp.", self.ytdlp));
+        }
+        if let Some(problem) = crate::confine::problem() {
+            problems.push(format!("radio cannot play: {problem}."));
         }
         if self.js_runtime.is_none() && !runs("deno", "--version") {
             problems.push("no JavaScript runtime (deno, node or bun): yt-dlp may miss YouTube formats.".to_owned());
@@ -424,11 +427,12 @@ fn end_processes(children: &mut [Child]) {
 /// ffmpeg that writes raw 48 kHz stereo float samples to its standard output. Its error
 /// messages go to the bot's own log.
 fn ffmpeg_to_pcm(tools: &Tools, input_args: &[&str], stdin: Stdio) -> io::Result<Child> {
-    ffmpeg_command(tools, input_args).stdin(stdin).spawn()
+    as_decoder(Command::new(&tools.ffmpeg), input_args).stdin(stdin).spawn()
 }
 
-fn ffmpeg_command(tools: &Tools, input_args: &[&str]) -> Command {
-    let mut command = Command::new(&tools.ffmpeg);
+/// Gives a command that starts ffmpeg the arguments that make it decode `input_args` to raw
+/// sound on its standard output.
+fn as_decoder(mut command: Command, input_args: &[&str]) -> Command {
     command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args(input_args)
@@ -458,9 +462,10 @@ fn open_youtube(tools: &Tools, url: &str) -> io::Result<Pipeline> {
 
 /// Plays a web stream. Every connection ffmpeg makes for it (the stream, a redirect, a
 /// reconnect, the parts a playlist names) goes through the gate, which lets only public
-/// addresses pass. ffmpeg takes its proxy from the environment, for https too.
+/// addresses pass. ffmpeg takes its proxy from the environment, for https too, and the system
+/// lets it connect to nothing but the gate (`crate::confine`).
 fn open_stream(tools: &Tools, url: &str) -> io::Result<Pipeline> {
-    let gate = tools.stream_proxy.as_deref().ok_or_else(|| io::Error::other("the gate for radio streams is not open"))?;
+    let gate = tools.stream_gate.ok_or_else(|| io::Error::other("the gate for radio streams is not open"))?;
     let input_args = [
         "-user_agent",
         STREAM_USER_AGENT,
@@ -481,9 +486,9 @@ fn open_stream(tools: &Tools, url: &str) -> io::Result<Pipeline> {
         "-i",
         url,
     ];
-    let mut command = ffmpeg_command(tools, &input_args);
+    let mut command = as_decoder(crate::confine::command(&tools.ffmpeg, gate)?, &input_args);
     // Nothing in the environment may send a connection around the gate.
-    command.env("http_proxy", gate).env_remove("no_proxy").env_remove("NO_PROXY").stdin(Stdio::null());
+    command.env("http_proxy", format!("http://{gate}")).env_remove("no_proxy").env_remove("NO_PROXY").stdin(Stdio::null());
     Pipeline::start(vec![command.spawn()?])
 }
 
@@ -1102,8 +1107,13 @@ mod tests {
     /// The real helper programs, with radio streams going through a gate of their own.
     async fn gated_tools() -> Arc<Tools> {
         let mut tools = real_tools();
-        tools.stream_proxy = Some(crate::gate::open().await.unwrap());
+        tools.stream_gate = Some(crate::gate::open().await.unwrap());
         Arc::new(tools)
+    }
+
+    /// An address on this computer where nothing listens.
+    fn shut_gate() -> std::net::SocketAddr {
+        "127.0.0.1:9".parse().unwrap()
     }
 
     async fn stream_seconds(tools: &Arc<Tools>, address: &str, stop_after: f64) -> Result<f64, String> {
@@ -1146,8 +1156,7 @@ mod tests {
     #[ignore = "uses the network"]
     async fn live_no_stream_goes_around_the_gate() {
         let mut tools = real_tools();
-        // Nothing listens here.
-        tools.stream_proxy = Some("http://127.0.0.1:9".to_owned());
+        tools.stream_gate = Some(shut_gate());
         let tools = Arc::new(tools);
         for address in ["https://stream.live.vc.bbcmedia.co.uk/bbc_world_service", "http://icecast.radiofrance.fr/franceinfo-hifi.aac"] {
             assert_eq!(stream_seconds(&tools, address, 2.0).await, Err("the source sent no sound".to_owned()), "{address}");
@@ -1173,7 +1182,15 @@ mod tests {
                 let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n").await;
             }
         });
-        for address in [format!("http://127.0.0.1:{port}/live"), format!("http://localhost:{port}/live"), format!("http://[::1]:{port}/live")] {
+        for address in [
+            format!("http://127.0.0.1:{port}/live"),
+            format!("http://localhost:{port}/live"),
+            format!("http://[::1]:{port}/live"),
+            // Forms in which ffmpeg connects by itself, without asking the gate. The system
+            // refuses the connection.
+            format!("tcp://127.0.0.1:{port}"),
+            format!("httpproxy://127.0.0.1:{port}/x.ts"),
+        ] {
             assert_eq!(stream_seconds(&tools, &address, 1.0).await, Err("the source sent no sound".to_owned()), "{address}");
         }
         assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the local server was never connected to");
@@ -1210,6 +1227,58 @@ mod tests {
         assert!(played * 4 >= stations.len() * 3, "most popular stations play");
     }
 
+    /// A playlist may name an address in a form that makes ffmpeg connect by itself
+    /// (`httpproxy://…`). Here the gate lets every address pass, so that a playlist can be served
+    /// from this computer: ffmpeg fetches it through the gate, and the system stops it from
+    /// connecting to the address the playlist names.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_playlist_cannot_send_the_player_around_the_gate() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut tools = real_tools();
+        if !runs(&tools.ffmpeg, "-version") || crate::confine::problem().is_some() {
+            return;
+        }
+        tools.stream_gate = Some(crate::gate::open_with(|_| true).await.unwrap());
+        let tools = Arc::new(tools);
+
+        let inside = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let inside_port = inside.local_addr().unwrap().port();
+        let reached_inside = Arc::new(AtomicUsize::new(0));
+        let count = reached_inside.clone();
+        tokio::spawn(async move {
+            while inside.accept().await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let playlists = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let playlist_port = playlists.local_addr().unwrap().port();
+        let served = Arc::new(AtomicUsize::new(0));
+        let count = served.clone();
+        tokio::spawn(async move {
+            let playlist = format!(
+                "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10.0,\nhttpproxy://127.0.0.1:{inside_port}/x.ts\n#EXT-X-ENDLIST\n"
+            );
+            while let Ok((mut stream, _)) = playlists.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 2048];
+                let _ = stream.read(&mut request).await;
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{playlist}",
+                    playlist.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+
+        let heard = stream_seconds(&tools, &format!("http://127.0.0.1:{playlist_port}/list.m3u8"), 1.0).await;
+        assert_eq!(heard, Err("the source sent no sound".to_owned()));
+        assert!(served.load(Ordering::SeqCst) >= 1, "ffmpeg did fetch the playlist, through the gate");
+        assert_eq!(reached_inside.load(Ordering::SeqCst), 0, "and did not connect to what it names");
+    }
+
     #[test]
     fn a_stream_that_points_at_a_local_file_plays_nothing() {
         let mut tools = real_tools();
@@ -1217,7 +1286,7 @@ mod tests {
             return;
         }
         // No gate is needed to see this: the address never gets as far as a connection.
-        tools.stream_proxy = Some("http://127.0.0.1:9".to_owned());
+        tools.stream_gate = Some(shut_gate());
         let error = open_stream(&tools, "file:///etc/hostname").err().expect("no local file is ever played");
         assert_eq!(error.to_string(), "the source sent no sound");
     }
@@ -1294,7 +1363,7 @@ mod tests {
             core::{codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint},
         };
 
-        let tools = Tools { ytdlp: "yt-dlp".to_owned(), ffmpeg: "ffmpeg".to_owned(), js_runtime: None, stream_proxy: None };
+        let tools = Tools { ytdlp: "yt-dlp".to_owned(), ffmpeg: "ffmpeg".to_owned(), js_runtime: None, stream_gate: None };
         if !runs(&tools.ffmpeg, "-version") {
             eprintln!("ffmpeg is not installed: skipped");
             return;

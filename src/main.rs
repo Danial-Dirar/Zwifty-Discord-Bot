@@ -5,6 +5,7 @@ mod audio;
 mod cards;
 mod commands;
 mod config;
+mod confine;
 mod db;
 mod events;
 mod gate;
@@ -61,7 +62,7 @@ async fn main() -> Result<()> {
 
     let mut tools = audio::Tools::detect(&config);
     // Radio streams are fetched through a gate that lets only public addresses pass.
-    tools.stream_proxy = Some(gate::open().await.context("cannot open the gate for radio streams")?);
+    tools.stream_gate = Some(gate::open().await.context("cannot open the gate for radio streams")?);
     let tools = Arc::new(tools);
     for problem in tools.problems() {
         tracing::warn!("{problem}");

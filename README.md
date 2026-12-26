@@ -78,7 +78,7 @@ timetable. The city is one of the eight divisional cities (Dhaka unless changed 
 |---|---|
 | Language | [Rust](https://www.rust-lang.org), 2024 edition, on [Tokio](https://tokio.rs) |
 | Discord | [serenity](https://github.com/serenity-rs/serenity) (gateway, HTTP, cache) and [poise](https://github.com/serenity-rs/poise) (prefix and slash commands from one definition) |
-| Voice | [songbird](https://github.com/serenity-rs/songbird), including Discord's end-to-end voice encryption, fed by `yt-dlp` and `ffmpeg`. Radio streams reach `ffmpeg` through a built-in filtering proxy |
+| Voice | [songbird](https://github.com/serenity-rs/songbird), including Discord's end-to-end voice encryption, fed by `yt-dlp` and `ffmpeg`. Radio streams reach `ffmpeg` through a built-in filtering proxy, with `ffmpeg` held to it by the system sandbox (`sandbox-exec` on macOS, [Landlock](https://landlock.io) on Linux) |
 | Cards | SVG drawn by [resvg](https://github.com/linebender/resvg) with Noto Sans built in; no browser, no image service |
 | Data | SQLite through [rusqlite](https://github.com/rusqlite/rusqlite), bundled, in one file |
 | Web | [reqwest](https://github.com/seanmonstar/reqwest) for Radio Browser, the Facebook Graph API and the meme service |
@@ -163,6 +163,7 @@ src/config.rs      settings from .env
 src/audio.rs       YouTube lookup, the yt-dlp/ffmpeg audio road, per-server player, spoken reminders
 src/radio.rs       Radio Browser client, and which addresses count as public
 src/gate.rs        the proxy that keeps radio streams on the public internet
+src/confine.rs     the system sandbox that keeps the radio player behind that proxy
 src/news.rs        Facebook page reader and the news watcher
 src/quiz.rs        questions made from news stories, and who answered what
 src/xp.rs          level maths
@@ -206,6 +207,11 @@ To change what the bot says at prayer times, edit the words or the voice in
   through a small proxy inside the bot (`src/gate.rs`). It looks each name up itself, lets the
   connection pass only when every address behind the name is on the public internet, and
   connects to the address it checked. With the proxy gone, nothing plays.
+- The player cannot go around that proxy either: it runs under a rule of the operating system
+  that allows it one network connection, the one to the proxy (`src/confine.rs`). On macOS
+  this is `sandbox-exec`; on Linux it is Landlock, which needs kernel 6.7 or later and limits
+  the player to the proxy's port. On a system with neither, radio is off and the log says so
+  at startup; music from YouTube is not affected.
 - A playlist adds at most 50 tracks at a time.
 - The bot never leaves a voice channel by itself, so a radio station left on in an empty channel
   keeps streaming until `!z radio stop` or `!z leave`. A restart of the bot does take it out of
