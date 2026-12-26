@@ -41,8 +41,30 @@ const POWERFUL: serenity::Permissions = serenity::Permissions::from_bits_truncat
 struct Asker {
     owner: bool,
     administrator: bool,
+    /// Manage Roles for the whole server. The same switch on one channel only means "manage
+    /// this channel's permissions", and does not count.
+    manage_roles: bool,
     /// The position of the member's highest role.
     highest: u16,
+}
+
+/// Why a member has no say over level roles at all, if they have none.
+fn no_say(asker: &Asker) -> Option<&'static str> {
+    (!(asker.owner || asker.administrator || asker.manage_roles))
+        .then_some("Level roles are for members who have **Manage Roles** in the whole server, not in one channel only.")
+}
+
+/// Who is asking. Nothing is decided without the member's own roles.
+async fn asker(ctx: Context<'_>) -> Result<Asker, Error> {
+    let asking = ctx.author_member().await.context("I cannot see your roles in this server. Try again in a moment.")?;
+    let cached = ctx.guild().context("I do not know this server yet. Try again in a moment.")?;
+    let permissions = cached.member_permissions(&asking);
+    Ok(Asker {
+        owner: cached.owner_id == asking.user.id,
+        administrator: permissions.administrator(),
+        manage_roles: permissions.manage_roles(),
+        highest: asking.roles.iter().filter_map(|id| cached.roles.get(id)).map(|held| held.position).max().unwrap_or(0),
+    })
 }
 
 /// Why a member may not turn a role into a reward, if they may not.
@@ -53,6 +75,9 @@ struct Asker {
 fn refusal(asker: &Asker, role_position: u16, role_permissions: serenity::Permissions) -> Option<&'static str> {
     if asker.owner {
         return None;
+    }
+    if let Some(reason) = no_say(asker) {
+        return Some(reason);
     }
     if asker.highest <= role_position {
         return Some("is not below your own highest role, so you cannot make it a reward. Someone above it can.");
@@ -198,26 +223,21 @@ pub async fn add(
     if role.id.get() == guild.get() || role.managed {
         bail!("**{}** cannot be given by hand: it is everyone's role, or it belongs to an app.", clean(&role.name, 60));
     }
-    // Without the member's own roles nothing is saved: the check below needs them.
-    let asking = ctx.author_member().await.context("I cannot see your roles in this server. Try again in a moment.")?;
-    let (may_manage, above_role, asker) = {
-        let cached = ctx.guild().context("I do not know this server yet. Try again in a moment.")?;
-        let highest_of = |member: &serenity::Member| {
-            member.roles.iter().filter_map(|id| cached.roles.get(id)).map(|held| held.position).max().unwrap_or(0)
-        };
-        let asker = Asker {
-            owner: cached.owner_id == asking.user.id,
-            administrator: cached.member_permissions(&asking).administrator(),
-            highest: highest_of(&asking),
-        };
-        // Discord lets a bot give only roles that sit below its own highest one.
-        let me = cached.members.get(&ctx.framework().bot_id()).context("I cannot see my own roles in this server yet. Try again in a moment.")?;
-        let permissions = cached.member_permissions(me);
-        (permissions.manage_roles() || permissions.administrator(), highest_of(me) > role.position, asker)
-    };
+    let asker = asker(ctx).await?;
+    if let Some(reason) = no_say(&asker) {
+        bail!("{reason}");
+    }
     if let Some(reason) = refusal(&asker, role.position, role.permissions) {
         bail!("**{}** {reason}", clean(&role.name, 60));
     }
+    // Discord lets a bot give only roles that sit below its own highest one.
+    let (may_manage, above_role) = {
+        let cached = ctx.guild().context("I do not know this server yet. Try again in a moment.")?;
+        let me = cached.members.get(&ctx.framework().bot_id()).context("I cannot see my own roles in this server yet. Try again in a moment.")?;
+        let permissions = cached.member_permissions(me);
+        let highest = me.roles.iter().filter_map(|id| cached.roles.get(id)).map(|mine| mine.position).max().unwrap_or(0);
+        (permissions.manage_roles() || permissions.administrator(), highest > role.position)
+    };
     if !may_manage {
         bail!("I need the **Manage Roles** permission to give roles. Add it to my role in Server Settings > Roles, then try again.");
     }
@@ -250,6 +270,9 @@ pub async fn remove(
     level: u32,
 ) -> Result<(), Error> {
     let guild = guild_id(ctx)?;
+    if let Some(reason) = no_say(&asker(ctx).await?) {
+        bail!("{reason}");
+    }
     let text = if ctx.data().db.remove_level_role(guild.get(), u64::from(level))? {
         format!("Level {level} no longer gives a role. Members who have it keep it.")
     } else {
@@ -277,7 +300,16 @@ mod tests {
     const PLAIN: serenity::Permissions = serenity::Permissions::SEND_MESSAGES;
 
     fn moderator(highest: u16) -> Asker {
-        Asker { owner: false, administrator: false, highest }
+        Asker { owner: false, administrator: false, manage_roles: true, highest }
+    }
+
+    #[test]
+    fn manage_roles_in_one_channel_only_gives_no_say() {
+        let channel_only = Asker { owner: false, administrator: false, manage_roles: false, highest: 9 };
+        assert!(no_say(&channel_only).is_some());
+        assert_eq!(refusal(&channel_only, 2, PLAIN), no_say(&channel_only));
+        assert_eq!(no_say(&moderator(1)), None);
+        assert_eq!(no_say(&Asker { owner: true, administrator: false, manage_roles: false, highest: 0 }), None);
     }
 
     #[test]
@@ -286,7 +318,7 @@ mod tests {
         assert!(refusal(&moderator(5), 5, PLAIN).is_some(), "their own highest role");
         assert!(refusal(&moderator(5), 9, PLAIN).is_some(), "a role above them");
         // An administrator is held to the same order of roles, as in Discord itself.
-        let administrator = Asker { owner: false, administrator: true, highest: 5 };
+        let administrator = Asker { owner: false, administrator: true, manage_roles: true, highest: 5 };
         assert!(refusal(&administrator, 9, PLAIN).is_some());
         // A member with no role at all can reward nothing.
         assert!(refusal(&moderator(0), 0, PLAIN).is_some());
@@ -301,14 +333,14 @@ mod tests {
             serenity::Permissions::MENTION_EVERYONE,
         ] {
             assert!(refusal(&moderator(5), 2, PLAIN | power).is_some(), "{power:?}");
-            let administrator = Asker { owner: false, administrator: true, highest: 5 };
+            let administrator = Asker { owner: false, administrator: true, manage_roles: true, highest: 5 };
             assert_eq!(refusal(&administrator, 2, PLAIN | power), None, "{power:?}");
         }
     }
 
     #[test]
     fn the_owner_decides_freely() {
-        let owner = Asker { owner: true, administrator: false, highest: 0 };
+        let owner = Asker { owner: true, administrator: false, manage_roles: false, highest: 0 };
         assert_eq!(refusal(&owner, 40, serenity::Permissions::ADMINISTRATOR), None);
     }
 }

@@ -55,6 +55,9 @@ pub struct Tools {
     /// yt-dlp needs a JavaScript runtime for YouTube and only looks for `deno` by itself.
     /// When deno is missing but another runtime is installed, it is named here.
     pub js_runtime: Option<String>,
+    /// The gate (`crate::gate`) that radio streams are fetched through. Without it no stream
+    /// is played.
+    pub stream_proxy: Option<String>,
 }
 
 impl Tools {
@@ -64,7 +67,7 @@ impl Tools {
         } else {
             ["node", "bun"].into_iter().find(|name| runs(name, "--version")).map(str::to_owned)
         };
-        Self { ytdlp: config.ytdlp_path.clone(), ffmpeg: config.ffmpeg_path.clone(), js_runtime }
+        Self { ytdlp: config.ytdlp_path.clone(), ffmpeg: config.ffmpeg_path.clone(), js_runtime, stream_proxy: None }
     }
 
     /// Plain-language problems with the helper programs, for the log at startup.
@@ -421,14 +424,18 @@ fn end_processes(children: &mut [Child]) {
 /// ffmpeg that writes raw 48 kHz stereo float samples to its standard output. Its error
 /// messages go to the bot's own log.
 fn ffmpeg_to_pcm(tools: &Tools, input_args: &[&str], stdin: Stdio) -> io::Result<Child> {
-    Command::new(&tools.ffmpeg)
+    ffmpeg_command(tools, input_args).stdin(stdin).spawn()
+}
+
+fn ffmpeg_command(tools: &Tools, input_args: &[&str]) -> Command {
+    let mut command = Command::new(&tools.ffmpeg);
+    command
         .args(["-nostdin", "-hide_banner", "-loglevel", "error"])
         .args(input_args)
         .args(["-vn", "-f", "f32le", "-ar", "48000", "-ac", "2", "-c:a", "pcm_f32le", "pipe:1"])
-        .stdin(stdin)
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    command
 }
 
 fn open_youtube(tools: &Tools, url: &str) -> io::Result<Pipeline> {
@@ -449,7 +456,11 @@ fn open_youtube(tools: &Tools, url: &str) -> io::Result<Pipeline> {
     }
 }
 
+/// Plays a web stream. Every connection ffmpeg makes for it (the stream, a redirect, a
+/// reconnect, the parts a playlist names) goes through the gate, which lets only public
+/// addresses pass. ffmpeg takes its proxy from the environment, for https too.
 fn open_stream(tools: &Tools, url: &str) -> io::Result<Pipeline> {
+    let gate = tools.stream_proxy.as_deref().ok_or_else(|| io::Error::other("the gate for radio streams is not open"))?;
     let input_args = [
         "-user_agent",
         STREAM_USER_AGENT,
@@ -463,17 +474,17 @@ fn open_stream(tools: &Tools, url: &str) -> io::Result<Pipeline> {
         // A connection that goes silent for 15 seconds is given up, not waited on for ever.
         "-rw_timeout",
         "15000000",
-        // The address was checked before it came here (`radio::public_stream_url`), with its
-        // redirects followed. The player goes nowhere else.
-        "-max_redirects",
-        "0",
         // A station's playlist may only point at web addresses, never at local files.
+        // `httpproxy` is how https reaches the gate.
         "-protocol_whitelist",
-        "http,https,tcp,tls,crypto",
+        "http,https,tcp,tls,crypto,httpproxy",
         "-i",
         url,
     ];
-    Pipeline::start(vec![ffmpeg_to_pcm(tools, &input_args, Stdio::null())?])
+    let mut command = ffmpeg_command(tools, &input_args);
+    // Nothing in the environment may send a connection around the gate.
+    command.env("http_proxy", gate).env_remove("no_proxy").env_remove("NO_PROXY").stdin(Stdio::null());
+    Pipeline::start(vec![command.spawn()?])
 }
 
 /// A sound file that is part of the program (a spoken reminder), handed to ffmpeg on its
@@ -1088,18 +1099,84 @@ mod tests {
         assert!(error.to_string().starts_with("YouTube: "));
     }
 
-    #[test]
+    /// The real helper programs, with radio streams going through a gate of their own.
+    async fn gated_tools() -> Arc<Tools> {
+        let mut tools = real_tools();
+        tools.stream_proxy = Some(crate::gate::open().await.unwrap());
+        Arc::new(tools)
+    }
+
+    async fn stream_seconds(tools: &Arc<Tools>, address: &str, stop_after: f64) -> Result<f64, String> {
+        let (tools, address) = (tools.clone(), address.to_owned());
+        tokio::task::spawn_blocking(move || {
+            open_stream(&tools, &address).map(|pipeline| decode_seconds(pipeline, stop_after)).map_err(|e| e.to_string())
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     #[ignore = "uses the network"]
-    fn live_radio_streams_play_plain_and_hls() {
-        let tools = real_tools();
+    async fn live_radio_streams_play_plain_and_hls() {
+        let tools = gated_tools().await;
         for address in [
             "https://stream.live.vc.bbcmedia.co.uk/bbc_world_service",
             "http://as-hls-ww-live.akamaized.net/pool_87948813/live/ww/bbc_world_service/bbc_world_service.isml/bbc_world_service-audio%3d128000.norewind.m3u8",
         ] {
-            let heard = decode_seconds(open_stream(&tools, address).unwrap(), 4.0);
+            let heard = stream_seconds(&tools, address, 4.0).await.unwrap();
             println!("decoded {heard:.1} s from {address}");
             assert!(heard >= 4.0);
         }
+    }
+
+    /// Live: plays the address in STREAM_URL through the gate, to look into one station.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "uses the network"]
+    async fn live_one_stream() {
+        let address = std::env::var("STREAM_URL").expect("STREAM_URL");
+        let tools = gated_tools().await;
+        for attempt in 1..=3 {
+            println!("try {attempt}: {:?}", stream_seconds(&tools, &address, 2.0).await);
+        }
+    }
+
+    /// A stream is fetched through the gate and by no other way: with the gate shut, a public
+    /// station is silent.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "uses the network"]
+    async fn live_no_stream_goes_around_the_gate() {
+        let mut tools = real_tools();
+        // Nothing listens here.
+        tools.stream_proxy = Some("http://127.0.0.1:9".to_owned());
+        let tools = Arc::new(tools);
+        for address in ["https://stream.live.vc.bbcmedia.co.uk/bbc_world_service", "http://icecast.radiofrance.fr/franceinfo-hifi.aac"] {
+            assert_eq!(stream_seconds(&tools, address, 2.0).await, Err("the source sent no sound".to_owned()), "{address}");
+        }
+    }
+
+    /// A web server on this computer is never played from, whether it is named directly or a
+    /// public-looking playlist points at it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_on_this_computer_is_not_fetched() {
+        use tokio::io::AsyncWriteExt as _;
+        let tools = gated_tools().await;
+        if !runs(&tools.ffmpeg, "-version") {
+            return;
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = reached.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: audio/mpeg\r\n\r\n").await;
+            }
+        });
+        for address in [format!("http://127.0.0.1:{port}/live"), format!("http://localhost:{port}/live"), format!("http://[::1]:{port}/live")] {
+            assert_eq!(stream_seconds(&tools, &address, 1.0).await, Err("the source sent no sound".to_owned()), "{address}");
+        }
+        assert!(!reached.load(std::sync::atomic::Ordering::SeqCst), "the local server was never connected to");
     }
 
     /// Live: the most played stations, worldwide and in Bangladesh, still play after their
@@ -1107,8 +1184,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "uses the network"]
     async fn live_popular_stations_play_through_the_address_check() {
-        use crate::radio::{RadioBrowser, Search, public_stream_url};
-        let tools = Arc::new(real_tools());
+        use crate::radio::{RadioBrowser, Search, check_public};
+        let tools = gated_tools().await;
         let radio = RadioBrowser::new(reqwest::Client::builder().user_agent("zwifty-bot-test").build().unwrap());
         let timeout = Duration::from_secs(10);
         let mut stations = radio.search(Search { limit: 12, ..Default::default() }, timeout).await.unwrap();
@@ -1116,25 +1193,16 @@ mod tests {
 
         let mut played = 0;
         for station in &stations {
-            let outcome = match public_stream_url("zwifty-bot-test", station.stream_url()).await {
+            let outcome = match check_public(station.stream_url()).await {
                 Err(error) => format!("refused: {error}"),
-                Ok(stream) => {
-                    let (tools, address) = (tools.clone(), stream.clone());
-                    let heard = tokio::task::spawn_blocking(move || {
-                        open_stream(&tools, &address).map(|pipeline| decode_seconds(pipeline, 2.0)).map_err(|e| e.to_string())
-                    })
-                    .await
-                    .unwrap();
-                    let moved = if stream == station.stream_url() { String::new() } else { format!(" (followed to {stream})") };
-                    match heard {
-                        Ok(seconds) if seconds >= 2.0 => {
-                            played += 1;
-                            format!("plays{moved}")
-                        }
-                        Ok(seconds) => format!("only {seconds:.1} s{moved}"),
-                        Err(error) => format!("silent: {error}{moved}"),
+                Ok(()) => match stream_seconds(&tools, station.stream_url(), 2.0).await {
+                    Ok(seconds) if seconds >= 2.0 => {
+                        played += 1;
+                        "plays".to_owned()
                     }
-                }
+                    Ok(seconds) => format!("only {seconds:.1} s"),
+                    Err(error) => format!("silent: {error}"),
+                },
             };
             println!("{} | {} | {outcome}", station.display_name(), station.stream_url());
         }
@@ -1144,10 +1212,12 @@ mod tests {
 
     #[test]
     fn a_stream_that_points_at_a_local_file_plays_nothing() {
-        let tools = real_tools();
+        let mut tools = real_tools();
         if !runs(&tools.ffmpeg, "-version") {
             return;
         }
+        // No gate is needed to see this: the address never gets as far as a connection.
+        tools.stream_proxy = Some("http://127.0.0.1:9".to_owned());
         let error = open_stream(&tools, "file:///etc/hostname").err().expect("no local file is ever played");
         assert_eq!(error.to_string(), "the source sent no sound");
     }
@@ -1224,7 +1294,7 @@ mod tests {
             core::{codecs::DecoderOptions, formats::FormatOptions, io::MediaSourceStream, meta::MetadataOptions, probe::Hint},
         };
 
-        let tools = Tools { ytdlp: "yt-dlp".to_owned(), ffmpeg: "ffmpeg".to_owned(), js_runtime: None };
+        let tools = Tools { ytdlp: "yt-dlp".to_owned(), ffmpeg: "ffmpeg".to_owned(), js_runtime: None, stream_proxy: None };
         if !runs(&tools.ffmpeg, "-version") {
             eprintln!("ffmpeg is not installed: skipped");
             return;

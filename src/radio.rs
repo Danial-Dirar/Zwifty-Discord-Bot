@@ -10,8 +10,6 @@ use std::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::Deserialize;
 
-/// Most redirects followed from a station's address to the stream itself.
-const STREAM_REDIRECTS: usize = 5;
 const NOT_PUBLIC: &str = "That station's address is not on the public internet, so I will not play it.";
 
 /// Used until the live server list has been fetched, and again when that fetch fails.
@@ -201,7 +199,7 @@ impl RadioBrowser {
 }
 
 /// Only plain web streams are handed to the player, and never one whose address names this
-/// computer or a private network. Names are looked up later, by [`public_stream_url`].
+/// computer or a private network. Names are looked up later, by the gate (`crate::gate`).
 pub fn is_playable(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| web_host(&url).is_some_and(|host| literal_address(&host).is_none_or(is_public_address)))
 }
@@ -212,8 +210,12 @@ fn web_host(url: &reqwest::Url) -> Option<String> {
         return None;
     }
     let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-    let local = host == "localhost" || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end));
-    (!host.is_empty() && !local).then_some(host)
+    (!host.is_empty() && !is_local_name(&host)).then_some(host)
+}
+
+/// Names that mean this computer or its own network.
+fn is_local_name(host: &str) -> bool {
+    host == "localhost" || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|end| host.ends_with(end))
 }
 
 /// The address a host is, when it is written as numbers and not as a name.
@@ -269,14 +271,26 @@ fn is_public_v4(address: Ipv4Addr) -> bool {
     !special
 }
 
-/// Every address a stream's host has, or an error when even one of them is not public. A name
-/// that answers with both a public and a private address is refused: the player would be free
-/// to pick the private one.
-async fn public_addresses(url: &reqwest::Url) -> Result<Vec<SocketAddr>> {
-    let host = web_host(url).context(NOT_PUBLIC)?;
-    let port = url.port_or_known_default().unwrap_or(80);
+/// Why a host cannot be connected to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoWay {
+    /// It is this computer, or on a private network, or in a range set aside for special uses.
+    NotPublic,
+    /// Its name gives no address.
+    NotFound,
+}
+
+/// Every address a host has, or the reason it cannot be connected to. `allow` says which
+/// addresses are fine ([`is_public_address`] outside tests). A name that answers with both an
+/// allowed address and another one is refused whole.
+///
+/// Whoever connects must use one of the addresses returned here, not look the name up again: a
+/// second lookup may be answered differently.
+pub async fn public_addresses(host: &str, port: u16, allow: fn(IpAddr) -> bool) -> Result<Vec<SocketAddr>, NoWay> {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
     let addresses: Vec<SocketAddr> = match literal_address(&host) {
         Some(address) => vec![SocketAddr::new(address, port)],
+        None if host.is_empty() || is_local_name(&host) => return Err(NoWay::NotPublic),
         None => tokio::time::timeout(Duration::from_secs(8), tokio::net::lookup_host((host.as_str(), port)))
             .await
             .ok()
@@ -285,51 +299,25 @@ async fn public_addresses(url: &reqwest::Url) -> Result<Vec<SocketAddr>> {
             .unwrap_or_default(),
     };
     if addresses.is_empty() {
-        bail!("That station's address cannot be found right now.");
+        return Err(NoWay::NotFound);
     }
-    if !addresses.iter().all(|address| is_public_address(address.ip())) {
-        bail!(NOT_PUBLIC);
+    if !addresses.iter().all(|address| allow(address.ip())) {
+        return Err(NoWay::NotPublic);
     }
     Ok(addresses)
 }
 
-/// Follows a station's address to the stream itself and returns where it ends, checking at each
-/// step that the address is on the public internet. Station lists are written by anyone, and a
-/// station must not be a way to make this computer fetch from itself or its own network.
-///
-/// The player is then told to follow no redirects of its own, so it connects only to an address
-/// that was checked here.
-pub async fn public_stream_url(user_agent: &str, url: &str) -> Result<String> {
-    let mut current = reqwest::Url::parse(url).ok().context(NOT_PUBLIC)?;
-    for _ in 0..=STREAM_REDIRECTS {
-        let addresses = public_addresses(&current).await?;
-        // The request goes to the very addresses that were checked, not to a second lookup.
-        let mut client = reqwest::Client::builder()
-            .user_agent(user_agent)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(8));
-        if let Some(host) = current.host_str().filter(|host| literal_address(host).is_none()) {
-            client = client.resolve_to_addrs(host, &addresses);
-        }
-        let client = client.build().context("cannot build the HTTP client")?;
-        let answer = match client.get(current.clone()).timeout(Duration::from_secs(8)).send().await {
-            Ok(answer) => answer,
-            // Old stream servers answer in a way only players understand. The address itself
-            // was checked, and the player follows no redirect from it.
-            Err(_) => return Ok(current.into()),
-        };
-        let next = answer
-            .status()
-            .is_redirection()
-            .then(|| answer.headers().get(reqwest::header::LOCATION)?.to_str().ok())
-            .flatten()
-            .and_then(|location| current.join(location).ok());
-        match next {
-            Some(next) => current = next,
-            None => return Ok(current.into()),
-        }
+/// Says in plain words why a station cannot be played, when its address is not on the public
+/// internet. This is for the member who asked: the rule itself is kept by the gate
+/// (`crate::gate`) that every connection of the player goes through.
+pub async fn check_public(url: &str) -> Result<()> {
+    let url = reqwest::Url::parse(url).ok().context(NOT_PUBLIC)?;
+    let host = web_host(&url).context(NOT_PUBLIC)?;
+    match public_addresses(&host, url.port_or_known_default().unwrap_or(80), is_public_address).await {
+        Ok(_) => Ok(()),
+        Err(NoWay::NotPublic) => bail!(NOT_PUBLIC),
+        Err(NoWay::NotFound) => bail!("That station's address cannot be found right now."),
     }
-    bail!("That station sends the player from address to address without end.")
 }
 
 pub fn looks_like_uuid(text: &str) -> bool {
@@ -433,7 +421,7 @@ mod tests {
     #[tokio::test]
     async fn a_stream_that_is_not_public_is_refused_before_anything_is_fetched() {
         for address in ["http://127.0.0.1:1/live", "http://localhost/live", "file:///etc/hostname", "http://[::1]/"] {
-            let error = public_stream_url("test", address).await.unwrap_err();
+            let error = check_public(address).await.unwrap_err();
             assert_eq!(error.to_string(), NOT_PUBLIC, "{address}");
         }
     }

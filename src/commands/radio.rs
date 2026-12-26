@@ -174,8 +174,8 @@ pub async fn tune_in(
     text_channel: serenity::ChannelId,
     station: &Station,
 ) -> Result<serenity::CreateEmbed, Error> {
-    // Before the bot joins: a station whose address leaves the public internet is not played.
-    let stream = crate::radio::public_stream_url(crate::USER_AGENT, station.stream_url()).await?;
+    // Before the bot joins: a station whose address is not on the public internet is not played.
+    crate::radio::check_public(station.stream_url()).await?;
     let call = data.audio.join(ctx, guild, user, text_channel).await?;
     let volume = f32::from(data.db.volume(guild.get())?) / 100.0;
     let summary = station.summary();
@@ -193,7 +193,7 @@ pub async fn tune_in(
         thumbnail: logo.clone(),
         live: true,
     };
-    data.audio.play_radio(&ctx.http, guild, &call, info, &stream, Asked { by: user, volume }).await;
+    data.audio.play_radio(&ctx.http, guild, &call, info, station.stream_url(), Asked { by: user, volume }).await;
 
     // Radio Browser ranks stations by plays and asks apps to report them.
     let radio = data.radio.clone();

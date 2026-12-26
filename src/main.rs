@@ -7,6 +7,7 @@ mod commands;
 mod config;
 mod db;
 mod events;
+mod gate;
 mod levels;
 mod namaz;
 mod news;
@@ -58,7 +59,10 @@ async fn main() -> Result<()> {
         .build()
         .context("cannot build the HTTP client")?;
 
-    let tools = Arc::new(audio::Tools::detect(&config));
+    let mut tools = audio::Tools::detect(&config);
+    // Radio streams are fetched through a gate that lets only public addresses pass.
+    tools.stream_proxy = Some(gate::open().await.context("cannot open the gate for radio streams")?);
+    let tools = Arc::new(tools);
     for problem in tools.problems() {
         tracing::warn!("{problem}");
     }

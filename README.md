@@ -40,7 +40,7 @@ the bot works in place of the prefix.
 | **Zwifty news** | `!z news channel`, `!z news latest`, `!z news status`, `!z news off` | Every two minutes the bot reads the Facebook page and sends each new post, once, to the chosen channel: caption, poster and a button to the post. |
 | **News quiz** | `!z quiz`, `!z quiztop` | A sentence from a recent story with a number or a place left out, and four buttons. Everyone answers once within 20 seconds; a right answer earns 20 XP. |
 | **Levels** | `!z rank`, `!z leaderboard`, `!z levelups on` or `off` | A message earns 15 to 25 XP, at most once a minute per member. Commands for the bot earn none. `!z rank` draws a card. Only the count is kept: no message text is stored. |
-| **Level roles** | `!z levelrole add 10 @Regular`, `!z levelrole remove 10`, `!z levelrole list` | A member who reaches the level gets the role, and gets it back after leaving and rejoining. You can make a reward only of a role below your own highest one, and a role with moderation or management permissions only as an administrator. |
+| **Level roles** | `!z levelrole add 10 @Regular`, `!z levelrole remove 10`, `!z levelrole list` | A member who reaches the level gets the role, and gets it back after leaving and rejoining. You need Manage Roles in the whole server. You can make a reward only of a role below your own highest one, and a role with moderation or management permissions only as an administrator. |
 | **Welcome cards** | `!z welcome channel`, `!z welcome test`, `!z welcome off` | Each new member is greeted in the chosen channel with a card that carries their avatar, name and member number. |
 | **Prayer times** | `!z namaz`, `!z namaz reminders on` or `off`, `!z namaz voice on` or `off`, `!z namaz city Sylhet` | See [Prayer reminders](#prayer-reminders). |
 | **Fun** | `!z meme` (from a subreddit if you name one: `!z meme ProgrammerHumor`) | Adult and hidden posts are never shown. |
@@ -78,7 +78,7 @@ timetable. The city is one of the eight divisional cities (Dhaka unless changed 
 |---|---|
 | Language | [Rust](https://www.rust-lang.org), 2024 edition, on [Tokio](https://tokio.rs) |
 | Discord | [serenity](https://github.com/serenity-rs/serenity) (gateway, HTTP, cache) and [poise](https://github.com/serenity-rs/poise) (prefix and slash commands from one definition) |
-| Voice | [songbird](https://github.com/serenity-rs/songbird), including Discord's end-to-end voice encryption, fed by `yt-dlp` and `ffmpeg` |
+| Voice | [songbird](https://github.com/serenity-rs/songbird), including Discord's end-to-end voice encryption, fed by `yt-dlp` and `ffmpeg`. Radio streams reach `ffmpeg` through a built-in filtering proxy |
 | Cards | SVG drawn by [resvg](https://github.com/linebender/resvg) with Noto Sans built in; no browser, no image service |
 | Data | SQLite through [rusqlite](https://github.com/rusqlite/rusqlite), bundled, in one file |
 | Web | [reqwest](https://github.com/seanmonstar/reqwest) for Radio Browser, the Facebook Graph API and the meme service |
@@ -161,7 +161,8 @@ reason music stops working.
 src/main.rs        startup, shared data, background tasks
 src/config.rs      settings from .env
 src/audio.rs       YouTube lookup, the yt-dlp/ffmpeg audio road, per-server player, spoken reminders
-src/radio.rs       Radio Browser client
+src/radio.rs       Radio Browser client, and which addresses count as public
+src/gate.rs        the proxy that keeps radio streams on the public internet
 src/news.rs        Facebook page reader and the news watcher
 src/quiz.rs        questions made from news stories, and who answered what
 src/xp.rs          level maths
@@ -199,12 +200,12 @@ To change what the bot says at prayer times, edit the words or the voice in
 - `play` takes YouTube links only. Other links are refused, so the bot cannot be pointed at
   arbitrary addresses. A link is rewritten from its video and playlist IDs before yt-dlp sees
   it, and yt-dlp is limited to its YouTube readers.
-- Radio stations come from a list that anyone can add to. Before a station is played, its
-  address and every redirect from it are checked: one that leads to the bot's own computer or
-  to a private network is refused, and the player follows no redirect by itself. What the
-  check cannot see is a name that changes its address between the check and the connection, or
-  the segment addresses inside an HLS playlist. Run the bot where its own network holds nothing
-  that answers unauthenticated requests, if that matters to you.
+- Radio stations come from a list that anyone can add to, so a station must not be a way to
+  make the bot fetch from its own computer or home network. Every connection the player makes
+  for a stream (the stream itself, a redirect, a reconnect, the parts a playlist names) goes
+  through a small proxy inside the bot (`src/gate.rs`). It looks each name up itself, lets the
+  connection pass only when every address behind the name is on the public internet, and
+  connects to the address it checked. With the proxy gone, nothing plays.
 - A playlist adds at most 50 tracks at a time.
 - The bot never leaves a voice channel by itself, so a radio station left on in an empty channel
   keeps streaming until `!z radio stop` or `!z leave`. A restart of the bot does take it out of
