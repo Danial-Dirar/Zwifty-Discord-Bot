@@ -1,0 +1,34 @@
+[package]
+name = "zwifty-bot"
+version = "0.1.0"
+edition = "2024"
+description = "Zwifty for Discord: YouTube music, world radio, Zwifty news and quiz, XP levels, welcome cards, prayer reminders and memes"
+repository = "https://github.com/Danial-Dirar/Zwifty-Discord-Bot"
+publish = false
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = "0.4"
+dotenvy = "0.15"
+poise = "0.7"
+rand = "0.10"
+# songbird 0.6 is built on reqwest 0.12 and symphonia 0.5: keep these two in step with it.
+# Draws the rank and welcome cards. Only the fonts in assets/fonts are used, never the system's.
+resvg = { version = "0.45", default-features = false, features = ["text", "raster-images"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "charset"] }
+symphonia = { version = "0.5", features = ["aac", "mp3", "isomp4", "mkv", "ogg", "wav", "flac", "vorbis", "pcm"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+songbird = { version = "0.6", features = ["builtin-queue"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "process"] }
+tracing = "0.1"
+# Measures names so they fit on a card. The version resvg already uses.
+ttf-parser = "0.25"
+tracing-subscriber = "0.3"
+
+[profile.release]
+lto = "thin"
+strip = true
